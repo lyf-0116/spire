@@ -35,17 +35,22 @@ type Config struct {
 	DataStore     datastore.DataStore
 	EntryPageSize int
 	CATTL         time.Duration
+	// TTLEnforcement selects how TTLs beyond the rotation-guaranteed maximum
+	// are handled on entry create/update. The zero value preserves audit-only
+	// warnings so existing long-lived registrations are not invalidated.
+	TTLEnforcement ca.LifetimeEnforcement
 }
 
 // Service defines the v1 entry service.
 type Service struct {
 	entryv1.UnsafeEntryServer
 
-	td            spiffeid.TrustDomain
-	ds            datastore.DataStore
-	ef            api.AuthorizedEntryFetcher
-	entryPageSize int
-	caTTL         time.Duration
+	td             spiffeid.TrustDomain
+	ds             datastore.DataStore
+	ef             api.AuthorizedEntryFetcher
+	entryPageSize  int
+	caTTL          time.Duration
+	ttlEnforcement ca.LifetimeEnforcement
 }
 
 // New creates a new v1 entry service.
@@ -57,11 +62,12 @@ func New(config Config) *Service {
 		config.EntryPageSize = defaultEntryPageSize
 	}
 	return &Service{
-		td:            config.TrustDomain,
-		ds:            config.DataStore,
-		ef:            config.EntryFetcher,
-		entryPageSize: config.EntryPageSize,
-		caTTL:         config.CATTL,
+		td:             config.TrustDomain,
+		ds:             config.DataStore,
+		ef:             config.EntryFetcher,
+		entryPageSize:  config.EntryPageSize,
+		caTTL:          config.CATTL,
+		ttlEnforcement: config.TTLEnforcement,
 	}
 }
 
@@ -297,6 +303,12 @@ func (s *Service) createEntry(ctx context.Context, e *types.Entry, outputMask *t
 	}
 
 	log = log.WithField(telemetry.SPIFFEID, cEntry.SpiffeId)
+
+	if ttlErr := s.enforceEntryTTLs(log, cEntry); ttlErr != nil {
+		return &entryv1.BatchCreateEntryResponse_Result{
+			Status: commonapi.MakeStatus(log, status.Code(ttlErr), "registration entry TTL rejected", ttlErr),
+		}
+	}
 
 	resultStatus := commonapi.OK()
 	regEntry, existing, err := s.ds.CreateOrReturnRegistrationEntry(ctx, cEntry)
@@ -661,6 +673,12 @@ func (s *Service) updateEntry(ctx context.Context, e *types.Entry, inputMask *ty
 	if err != nil {
 		return &entryv1.BatchUpdateEntryResponse_Result{
 			Status: commonapi.MakeStatus(log, codes.InvalidArgument, "failed to convert entry", err),
+		}
+	}
+
+	if ttlErr := s.enforceEntryTTLs(log.WithField(telemetry.SPIFFEID, convEntry.SpiffeId), convEntry); ttlErr != nil {
+		return &entryv1.BatchUpdateEntryResponse_Result{
+			Status: commonapi.MakeStatus(log, status.Code(ttlErr), "registration entry TTL rejected", ttlErr),
 		}
 	}
 

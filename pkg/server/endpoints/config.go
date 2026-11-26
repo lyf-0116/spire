@@ -58,6 +58,9 @@ type Config struct {
 	// CATTL is the configured CA/signing key lifetime, used for TTL warnings.
 	CATTL time.Duration
 
+	// TTLEnforcement controls enforcement of the rotation-guaranteed TTL cap.
+	TTLEnforcement ca.LifetimeEnforcement
+
 	// Bundle endpoint configuration
 	BundleEndpoint bundle.EndpointConfig
 
@@ -196,10 +199,11 @@ func (c *Config) makeAPIServers(entryFetcher api.AuthorizedEntryFetcher) APIServ
 			Uptime:       c.Uptime,
 		}),
 		EntryServer: entryv1.New(entryv1.Config{
-			CATTL:        c.CATTL,
-			TrustDomain:  c.TrustDomain,
-			DataStore:    ds,
-			EntryFetcher: entryFetcher,
+			CATTL:          c.CATTL,
+			TTLEnforcement: c.TTLEnforcement,
+			TrustDomain:    c.TrustDomain,
+			DataStore:      ds,
+			EntryFetcher:   entryFetcher,
 		}),
 		HealthServer: healthv1.New(healthv1.Config{
 			TrustDomain: c.TrustDomain,
@@ -209,12 +213,13 @@ func (c *Config) makeAPIServers(entryFetcher api.AuthorizedEntryFetcher) APIServ
 			Log: c.RootLog,
 		}),
 		SVIDServer: svidv1.New(svidv1.Config{
-			CATTL:        c.CATTL,
-			Clock:        c.Clock,
-			TrustDomain:  c.TrustDomain,
-			EntryFetcher: entryFetcher,
-			ServerCA:     c.ServerCA,
-			DataStore:    ds,
+			CATTL:          c.CATTL,
+			TTLEnforcement: c.TTLEnforcement,
+			Clock:          c.Clock,
+			TrustDomain:    c.TrustDomain,
+			EntryFetcher:   entryFetcher,
+			ServerCA:       c.ServerCA,
+			DataStore:      ds,
 		}),
 		TrustDomainServer: trustdomainv1.New(trustdomainv1.Config{
 			TrustDomain:     c.TrustDomain,

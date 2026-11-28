@@ -481,6 +481,7 @@ func (s *Server) newEndpointsServer(ctx context.Context, catalog catalog.Catalog
 		Catalog:                      catalog,
 		ServerCA:                     serverCA,
 		CATTL:                        s.config.CATTL,
+		TTLEnforcement:               s.config.TTLEnforcement,
 		Log:                          s.config.Log.WithField(telemetry.SubsystemName, telemetry.Endpoints),
 		RootLog:                      s.config.Log,
 		Metrics:                      metrics,

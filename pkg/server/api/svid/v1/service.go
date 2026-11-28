@@ -9,6 +9,7 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"time"
@@ -51,6 +52,9 @@ type Config struct {
 	DataStore    datastore.DataStore
 	CATTL        time.Duration
 	Clock        clock.Clock
+	// TTLEnforcement selects how TTLs beyond the rotation-guaranteed maximum
+	// are handled. The zero value preserves audit-only behavior.
+	TTLEnforcement ca.LifetimeEnforcement
 }
 
 // New creates a new SVID service
@@ -62,12 +66,13 @@ func New(config Config) *Service {
 		config.CATTL = credtemplate.DefaultX509CATTL
 	}
 	return &Service{
-		ca:    config.ServerCA,
-		ef:    config.EntryFetcher,
-		td:    config.TrustDomain,
-		ds:    config.DataStore,
-		caTTL: config.CATTL,
-		clock: config.Clock,
+		ca:             config.ServerCA,
+		ef:             config.EntryFetcher,
+		td:             config.TrustDomain,
+		ds:             config.DataStore,
+		caTTL:          config.CATTL,
+		clock:          config.Clock,
+		ttlEnforcement: config.TTLEnforcement,
 	}
 }
 
@@ -82,6 +87,7 @@ type Service struct {
 	useLegacyDownstreamX509CATTL bool
 	caTTL                        time.Duration
 	clock                        clock.Clock
+	ttlEnforcement               ca.LifetimeEnforcement
 }
 
 func (s *Service) MintX509SVID(ctx context.Context, req *svidv1.MintX509SVIDRequest) (*svidv1.MintX509SVIDResponse, error) {
@@ -133,10 +139,22 @@ func (s *Service) MintX509SVID(ctx context.Context, req *svidv1.MintX509SVIDRequ
 		return nil, commonapi.MakeErr(log, codes.InvalidArgument, "CSR DNS name contains a wildcard that covers another non-wildcard name", err)
 	}
 
+	requestedTTL := time.Duration(req.Ttl) * time.Second
+	commonX509SVIDLogFields := logrus.Fields{
+		telemetry.SPIFFEID: id.String(),
+		telemetry.DNSName:  strings.Join(csr.DNSNames, ","),
+		telemetry.Subject:  csr.Subject,
+	}
+
+	ttl, ttlDecision, err := s.capRequestedTTL(log.WithFields(commonX509SVIDLogFields), telemetry.X509SVIDTTL, requestedTTL)
+	if err != nil {
+		return nil, commonapi.MakeErr(log, status.Code(err), "rejected X509-SVID request", err)
+	}
+
 	x509SVID, err := s.ca.SignWorkloadX509SVID(ctx, ca.WorkloadX509SVIDParams{
 		SPIFFEID:  id,
 		PublicKey: csr.PublicKey,
-		TTL:       time.Duration(req.Ttl) * time.Second,
+		TTL:       ttl,
 		DNSNames:  dnsNames,
 		Subject:   csr.Subject,
 	})
@@ -144,16 +162,17 @@ func (s *Service) MintX509SVID(ctx context.Context, req *svidv1.MintX509SVIDRequ
 		return nil, commonapi.MakeErr(log, codes.Internal, "failed to sign X509-SVID", err)
 	}
 
-	commonX509SVIDLogFields := logrus.Fields{
-		telemetry.SPIFFEID: id.String(),
-		telemetry.DNSName:  strings.Join(csr.DNSNames, ","),
-		telemetry.Subject:  csr.Subject,
-	}
-	ca.WarnOnIncompatibleTTL(log.WithFields(commonX509SVIDLogFields), s.caTTL, time.Duration(req.Ttl)*time.Second, telemetry.X509SVIDTTL)
+	s.warnRequestedTTL(log.WithFields(commonX509SVIDLogFields), telemetry.X509SVIDTTL, requestedTTL)
 
-	rpccontext.AddRPCAuditFields(ctx, logrus.Fields{
+	auditFields := logrus.Fields{
 		telemetry.ExpiresAt: x509SVID[0].NotAfter.Format(time.RFC3339),
-	})
+	}
+	if fields := ttlAuditFields(ttlDecision); fields != nil {
+		for key, value := range fields {
+			auditFields[key] = value
+		}
+	}
+	rpccontext.AddRPCAuditFields(ctx, auditFields)
 
 	rpccontext.AuditRPCWithFields(ctx, commonX509SVIDLogFields)
 	log.WithField(telemetry.Expiration, x509SVID[0].NotAfter.Format(time.RFC3339)).
@@ -182,7 +201,7 @@ func (s *Service) MintJWTSVID(ctx context.Context, req *svidv1.MintJWTSVIDReques
 	if err != nil {
 		return nil, err
 	}
-	ca.WarnOnIncompatibleTTL(log.WithFields(fields), s.caTTL, time.Duration(req.Ttl)*time.Second, telemetry.JWTSVIDTTL)
+	s.warnRequestedTTL(log.WithFields(fields), telemetry.JWTSVIDTTL, time.Duration(req.Ttl)*time.Second)
 	rpccontext.AuditRPC(ctx)
 
 	return &svidv1.MintJWTSVIDResponse{
@@ -202,7 +221,7 @@ func (s *Service) MintWITSVID(ctx context.Context, req *svidv1.MintWITSVIDReques
 	if err != nil {
 		return nil, err
 	}
-	ca.WarnOnIncompatibleTTL(log.WithFields(fields), s.caTTL, time.Duration(req.Ttl)*time.Second, telemetry.WITSVIDTTL)
+	s.warnRequestedTTL(log.WithFields(fields), telemetry.WITSVIDTTL, time.Duration(req.Ttl)*time.Second)
 	rpccontext.AuditRPC(ctx)
 
 	return &svidv1.MintWITSVIDResponse{
@@ -235,7 +254,7 @@ func (s *Service) BatchNewX509SVID(ctx context.Context, req *svidv1.BatchNewX509
 	var results []*svidv1.BatchNewX509SVIDResponse_Result
 	for _, svidParam := range req.Params {
 		//  Create new SVID
-		r := s.newX509SVID(ctx, svidParam, entriesMap)
+		r, ttlAudit := s.newX509SVID(ctx, svidParam, entriesMap)
 		results = append(results, r)
 		spiffeID := ""
 		if r.Svid != nil {
@@ -255,6 +274,7 @@ func (s *Service) BatchNewX509SVID(ctx context.Context, req *svidv1.BatchNewX509
 			if r.Svid != nil {
 				fields[telemetry.ExpiresAt] = r.Svid.ExpiresAt
 			}
+			maps.Copy(fields, ttlAudit)
 
 			return fields
 		})
@@ -276,19 +296,20 @@ func (s *Service) findEntries(ctx context.Context, log logrus.FieldLogger, entri
 	return foundEntries, nil
 }
 
-// newX509SVID creates an X509-SVID using data from registration entry and key from CSR
-func (s *Service) newX509SVID(ctx context.Context, param *svidv1.NewX509SVIDParams, entries map[string]api.ReadOnlyEntry) *svidv1.BatchNewX509SVIDResponse_Result {
+// newX509SVID creates an X509-SVID using data from registration entry and key from CSR.
+// The returned fields carry TTL enforcement details for the per-result audit record.
+func (s *Service) newX509SVID(ctx context.Context, param *svidv1.NewX509SVIDParams, entries map[string]api.ReadOnlyEntry) (*svidv1.BatchNewX509SVIDResponse_Result, logrus.Fields) {
 	log := rpccontext.Logger(ctx)
 
 	switch {
 	case param.EntryId == "":
 		return &svidv1.BatchNewX509SVIDResponse_Result{
 			Status: commonapi.MakeStatus(log, codes.InvalidArgument, "missing entry ID", nil),
-		}
+		}, nil
 	case len(param.Csr) == 0:
 		return &svidv1.BatchNewX509SVIDResponse_Result{
 			Status: commonapi.MakeStatus(log, codes.InvalidArgument, "missing CSR", nil),
-		}
+		}, nil
 	}
 
 	log = log.WithField(telemetry.RegistrationID, param.EntryId)
@@ -297,20 +318,20 @@ func (s *Service) newX509SVID(ctx context.Context, param *svidv1.NewX509SVIDPara
 	if !ok {
 		return &svidv1.BatchNewX509SVIDResponse_Result{
 			Status: commonapi.MakeStatus(log, codes.NotFound, "entry not found or not authorized", nil),
-		}
+		}, nil
 	}
 
 	csr, err := x509.ParseCertificateRequest(param.Csr)
 	if err != nil {
 		return &svidv1.BatchNewX509SVIDResponse_Result{
 			Status: commonapi.MakeStatus(log, codes.InvalidArgument, "malformed CSR", err),
-		}
+		}, nil
 	}
 
 	if err := csr.CheckSignature(); err != nil {
 		return &svidv1.BatchNewX509SVIDResponse_Result{
 			Status: commonapi.MakeStatus(log, codes.InvalidArgument, "invalid CSR signature", err),
-		}
+		}, nil
 	}
 
 	spiffeID, err := api.TrustDomainMemberIDFromProto(ctx, s.td, entry.GetSpiffeId())
@@ -318,20 +339,28 @@ func (s *Service) newX509SVID(ctx context.Context, param *svidv1.NewX509SVIDPara
 		// This shouldn't be the case unless there is invalid data in the datastore
 		return &svidv1.BatchNewX509SVIDResponse_Result{
 			Status: commonapi.MakeStatus(log, codes.Internal, "entry has malformed SPIFFE ID", err),
-		}
+		}, nil
 	}
 	log = log.WithField(telemetry.SPIFFEID, spiffeID.String())
+
+	requestedTTL := time.Duration(entry.GetX509SvidTtl()) * time.Second
+	effectiveTTL, ttlDecision, ttlErr := s.capRequestedTTL(log, telemetry.X509SVIDTTL, requestedTTL)
+	if ttlErr != nil {
+		return &svidv1.BatchNewX509SVIDResponse_Result{
+			Status: commonapi.MakeStatus(log, status.Code(ttlErr), "X509-SVID TTL rejected", ttlErr),
+		}, nil
+	}
 
 	x509Svid, err := s.ca.SignWorkloadX509SVID(ctx, ca.WorkloadX509SVIDParams{
 		SPIFFEID:  spiffeID,
 		PublicKey: csr.PublicKey,
 		DNSNames:  entry.GetDnsNames(),
-		TTL:       time.Duration(entry.GetX509SvidTtl()) * time.Second,
+		TTL:       effectiveTTL,
 	})
 	if err != nil {
 		return &svidv1.BatchNewX509SVIDResponse_Result{
 			Status: commonapi.MakeStatus(log, codes.Internal, "failed to sign X509-SVID", err),
-		}
+		}, nil
 	}
 
 	log.WithField(telemetry.Expiration, x509Svid[0].NotAfter.Format(time.RFC3339)).
@@ -346,7 +375,7 @@ func (s *Service) newX509SVID(ctx context.Context, param *svidv1.NewX509SVIDPara
 			ExpiresAt: x509Svid[0].NotAfter.Unix(),
 		},
 		Status: commonapi.OK(),
-	}
+	}, ttlAuditFields(ttlDecision)
 }
 
 func (s *Service) mintJWTSVID(ctx context.Context, protoID *types.SPIFFEID, audience []string, ttl int32, includeJTI bool) (*types.JWTSVID, error) {
@@ -366,14 +395,24 @@ func (s *Service) mintJWTSVID(ctx context.Context, protoID *types.SPIFFEID, audi
 		return nil, commonapi.MakeErr(log, codes.InvalidArgument, "at least one audience is required", nil)
 	}
 
+	requestedTTL := time.Duration(ttl) * time.Second
+	effectiveTTL, ttlDecision, ttlErr := s.capRequestedTTL(log, telemetry.JWTSVIDTTL, requestedTTL)
+	if ttlErr != nil {
+		return nil, commonapi.MakeErr(log, status.Code(ttlErr), "rejected JWT-SVID request", ttlErr)
+	}
+
 	token, err := s.ca.SignWorkloadJWTSVID(ctx, ca.WorkloadJWTSVIDParams{
 		SPIFFEID:   id,
-		TTL:        time.Duration(ttl) * time.Second,
+		TTL:        effectiveTTL,
 		Audience:   audience,
 		IncludeJTI: includeJTI,
 	})
 	if err != nil {
 		return nil, commonapi.MakeErr(log, codes.Internal, "failed to sign JWT-SVID", err)
+	}
+
+	if fields := ttlAuditFields(ttlDecision); fields != nil {
+		rpccontext.AddRPCAuditFields(ctx, fields)
 	}
 
 	issuedAt, expiresAt, err := jwtsvid.GetTokenExpiry(token)
@@ -469,7 +508,7 @@ func (s *Service) BatchNewWITSVID(ctx context.Context, req *svidv1.BatchNewWITSV
 	var results []*svidv1.BatchNewWITSVIDResponse_Result
 	for _, svidParam := range req.Params {
 		//  Create new SVID
-		r := s.newWITSVID(ctx, svidParam, entriesMap)
+		r, ttlAudit := s.newWITSVID(ctx, svidParam, entriesMap)
 		results = append(results, r)
 		spiffeID := ""
 		if r.Svid != nil {
@@ -488,6 +527,7 @@ func (s *Service) BatchNewWITSVID(ctx context.Context, req *svidv1.BatchNewWITSV
 			if r.Svid != nil {
 				fields[telemetry.ExpiresAt] = r.Svid.ExpiresAt
 			}
+			maps.Copy(fields, ttlAudit)
 
 			return fields
 		})
@@ -515,9 +555,15 @@ func (s *Service) mintWITSVID(ctx context.Context, protoID *types.SPIFFEID, publ
 		return nil, commonapi.MakeErr(log, codes.InvalidArgument, "invalid signing algorithm or key type", err)
 	}
 
+	requestedTTL := time.Duration(ttl) * time.Second
+	effectiveTTL, ttlDecision, ttlErr := s.capRequestedTTL(log, telemetry.WITSVIDTTL, requestedTTL)
+	if ttlErr != nil {
+		return nil, commonapi.MakeErr(log, status.Code(ttlErr), "rejected WIT-SVID request", ttlErr)
+	}
+
 	token, err := s.ca.SignWorkloadWITSVID(ctx, ca.WorkloadWITSVIDParams{
 		SPIFFEID: id,
-		TTL:      time.Duration(ttl) * time.Second,
+		TTL:      effectiveTTL,
 		PublicKey: jose.JSONWebKey{
 			Algorithm: signingAlgorithm,
 			Key:       publicKey,
@@ -525,6 +571,10 @@ func (s *Service) mintWITSVID(ctx context.Context, protoID *types.SPIFFEID, publ
 	})
 	if err != nil {
 		return nil, commonapi.MakeErr(log, codes.Internal, "failed to sign WIT-SVID", err)
+	}
+
+	if fields := ttlAuditFields(ttlDecision); fields != nil {
+		rpccontext.AddRPCAuditFields(ctx, fields)
 	}
 
 	issuedAt, expiresAt, err := jwtsvid.GetTokenExpiry(token)
@@ -545,18 +595,18 @@ func (s *Service) mintWITSVID(ctx context.Context, protoID *types.SPIFFEID, publ
 }
 
 // newWITSVID creates an WIT-SVID using data from registration entry and public key from input params
-func (s *Service) newWITSVID(ctx context.Context, param *svidv1.NewWITSVIDParams, entries map[string]api.ReadOnlyEntry) *svidv1.BatchNewWITSVIDResponse_Result {
+func (s *Service) newWITSVID(ctx context.Context, param *svidv1.NewWITSVIDParams, entries map[string]api.ReadOnlyEntry) (*svidv1.BatchNewWITSVIDResponse_Result, logrus.Fields) {
 	log := rpccontext.Logger(ctx)
 
 	switch {
 	case param.EntryId == "":
 		return &svidv1.BatchNewWITSVIDResponse_Result{
 			Status: commonapi.MakeStatus(log, codes.InvalidArgument, "missing entry ID", nil),
-		}
+		}, nil
 	case len(param.PublicKey) == 0:
 		return &svidv1.BatchNewWITSVIDResponse_Result{
 			Status: commonapi.MakeStatus(log, codes.InvalidArgument, "missing public key", nil),
-		}
+		}, nil
 	}
 
 	log = log.WithField(telemetry.RegistrationID, param.EntryId)
@@ -565,20 +615,20 @@ func (s *Service) newWITSVID(ctx context.Context, param *svidv1.NewWITSVIDParams
 	if !ok {
 		return &svidv1.BatchNewWITSVIDResponse_Result{
 			Status: commonapi.MakeStatus(log, codes.NotFound, "entry not found or not authorized", nil),
-		}
+		}, nil
 	}
 
 	publicKey, err := x509.ParsePKIXPublicKey(param.PublicKey)
 	if err != nil {
 		return &svidv1.BatchNewWITSVIDResponse_Result{
 			Status: commonapi.MakeStatus(log, codes.InvalidArgument, "malformed public key", err),
-		}
+		}, nil
 	}
 
 	if err := ValidatePublicKeyAndSigningAlgorithm(publicKey, param.SigningAlgorithm); err != nil {
 		return &svidv1.BatchNewWITSVIDResponse_Result{
 			Status: commonapi.MakeStatus(log, codes.InvalidArgument, "invalid signing algorithm or key type", err),
-		}
+		}, nil
 	}
 
 	spiffeID, err := api.TrustDomainMemberIDFromProto(ctx, s.td, entry.GetSpiffeId())
@@ -586,10 +636,18 @@ func (s *Service) newWITSVID(ctx context.Context, param *svidv1.NewWITSVIDParams
 		// This shouldn't be the case unless there is invalid data in the datastore
 		return &svidv1.BatchNewWITSVIDResponse_Result{
 			Status: commonapi.MakeStatus(log, codes.Internal, "entry has malformed SPIFFE ID", err),
-		}
+		}, nil
 	}
 
 	log = log.WithField(telemetry.SPIFFEID, spiffeID.String())
+
+	requestedTTL := time.Duration(entry.GetWitSvidTtl()) * time.Second
+	effectiveTTL, ttlDecision, ttlErr := s.capRequestedTTL(log, telemetry.WITSVIDTTL, requestedTTL)
+	if ttlErr != nil {
+		return &svidv1.BatchNewWITSVIDResponse_Result{
+			Status: commonapi.MakeStatus(log, status.Code(ttlErr), "WIT-SVID TTL rejected", ttlErr),
+		}, nil
+	}
 
 	witSvid, err := s.ca.SignWorkloadWITSVID(ctx, ca.WorkloadWITSVIDParams{
 		SPIFFEID: spiffeID,
@@ -597,19 +655,19 @@ func (s *Service) newWITSVID(ctx context.Context, param *svidv1.NewWITSVIDParams
 			Algorithm: param.SigningAlgorithm,
 			Key:       publicKey,
 		},
-		TTL: time.Duration(entry.GetWitSvidTtl()) * time.Second,
+		TTL: effectiveTTL,
 	})
 	if err != nil {
 		return &svidv1.BatchNewWITSVIDResponse_Result{
 			Status: commonapi.MakeStatus(log, codes.Internal, "failed to sign WIT-SVID", err),
-		}
+		}, nil
 	}
 
 	issuedAt, expiresAt, err := jwtsvid.GetTokenExpiry(witSvid)
 	if err != nil {
 		return &svidv1.BatchNewWITSVIDResponse_Result{
 			Status: commonapi.MakeStatus(log, codes.Internal, "failed to get WIT-SVID expiry", err),
-		}
+		}, nil
 	}
 
 	return &svidv1.BatchNewWITSVIDResponse_Result{
@@ -620,7 +678,7 @@ func (s *Service) newWITSVID(ctx context.Context, param *svidv1.NewWITSVIDParams
 			IssuedAt:  issuedAt.Unix(),
 		},
 		Status: commonapi.OK(),
-	}
+	}, ttlAuditFields(ttlDecision)
 }
 
 func (s *Service) NewDownstreamX509CA(ctx context.Context, req *svidv1.NewDownstreamX509CARequest) (*svidv1.NewDownstreamX509CAResponse, error) {
@@ -666,7 +724,8 @@ func (s *Service) NewDownstreamX509CA(ctx context.Context, req *svidv1.NewDownst
 		return nil, commonapi.MakeErr(log, codes.Internal, "failed to sign downstream X.509 CA", err)
 	}
 	requestedTTL := time.Duration(ttl) * time.Second
-	ca.WarnOnIncompatibleTTL(log.WithField(telemetry.SPIFFEID, x509CASvid[0].URIs[0].String()), s.caTTL, requestedTTL, "downstream_ca_ttl")
+	downstreamMaxTTL, downstreamCATTL := s.signingTTLCeiling("downstream_ca_ttl")
+	ca.WarnOnTTLExceeds(log.WithField(telemetry.SPIFFEID, x509CASvid[0].URIs[0].String()), downstreamMaxTTL, downstreamCATTL, requestedTTL, "downstream_ca_ttl")
 	if requestedTTL > 0 && x509CASvid[0].NotAfter.Add(time.Second).Before(requestedAt.Add(requestedTTL)) {
 		log.WithFields(logrus.Fields{
 			telemetry.Alert:        true,

@@ -142,12 +142,24 @@ func (c *CA) SetX509CA(x509CA *ca.X509CA) {
 	c.ca.SetX509CA(x509CA)
 }
 
+func (c *CA) X509CA() *ca.X509CA {
+	return c.ca.X509CA()
+}
+
 func (c *CA) SetJWTKey(jwtKey *ca.JWTKey) {
 	c.ca.SetJWTKey(jwtKey)
 }
 
+func (c *CA) JWTKey() *ca.JWTKey {
+	return c.ca.JWTKey()
+}
+
 func (c *CA) SetWITKey(witKey *ca.WITKey) {
 	c.ca.SetWITKey(witKey)
+}
+
+func (c *CA) WITKey() *ca.WITKey {
+	return c.ca.WITKey()
 }
 
 func (c *CA) NotifyTaintedX509Authorities(taintedAuthorities []*x509.Certificate) {

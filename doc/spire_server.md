@@ -96,6 +96,7 @@ This may be useful for templating configuration files, for example across differ
 | `ratelimit`                             | Rate limiting configurations, usually used when the server is behind a load balancer (see below)                                                                                                                                                                                                                                                                                       |                                                                |
 | `socket_path`                           | Path to bind the SPIRE Server API socket to (Unix only)                                                                                                                                                                                                                                                                                                                                | /tmp/spire-server/private/api.sock                             |
 | `trust_domain`                          | The trust domain that this server belongs to (should be no more than 255 characters)                                                                                                                                                                                                                                                                                                   |                                                                |
+| `ttl_enforcement`                       | How TTLs exceeding the [rotation-guaranteed maximum](#ca-and-svid-lifetimes) are handled: `audit` only alerts, `truncate` caps the issued lifetime, or `reject` refuses the request. Defaults to `audit` so existing long-lived registrations are not invalidated on upgrade.                                                                                                              | `audit`                                                        |
 | `max_attested_node_info_staleness`      | How long to cache and use attested node information before requiring fetching up to date data from the datastore.                                                                                                                                                                                                                                                                      | 0s                                                             |
 
 | tls_config         | Description                                                                                                                                                                                           | Default                      |
@@ -184,6 +185,14 @@ When an UpstreamAuthority plugin is configured, `ca_ttl` is the _requested_ X.50
 For nested SPIRE deployments, apply the rotation relationship at each hop as described in [the UpstreamAuthority "spire" documentation](/doc/plugin_server_upstreamauthority_spire.md#ca-lifetimes).
 
 SPIRE Server emits warnings tagged `alert_type=shortened_lifetime` when requested TTLs exceed its rotation guarantees, or when CA preparation, issuance, or activation encounters limited usable lifetime. See [Logging](logging.md#alert-markers) for the general alert marker convention.
+
+The ceiling reported in these alerts is recomputed at signing time from the active signer's actual remaining lifetime together with the rotation schedule, making it the same bound that issuance enforces. Set `ttl_enforcement` to move from alert-only ("mark first") to active enforcement ("then block"):
+
+- `audit` (default): emit the structured alert but keep signing the requested lifetime. Use this to identify long-lived registrations before enforcing.
+- `truncate`: shorten any over-cap TTL to the effective ceiling. Registrations keep working, but credentials are no longer issued beyond the guaranteed lifetime; batches that used to expire together may become staggered. The actual `effective_ttl`, along with `requested_ttl` and `max_ttl`, is recorded in the audit trail.
+- `reject`: refuse over-cap mint requests and reject over-cap TTLs on registration entry create/update.
+
+Registration entries are stored rather than signed, so their write-time check uses the rotation-schedule maximum for the configured `ca_ttl`; signing additionally tightens the bound to the active signer's remaining lifetime.
 
 ### ML-DSA keys
 

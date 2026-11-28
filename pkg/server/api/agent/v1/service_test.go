@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -2458,6 +2460,80 @@ func TestCascadeDeleteJoinTokenAliasEntry(t *testing.T) {
 	require.Equal(t, aliasEntryID, events.Events[0].EntryID)
 }
 
+// TestAttestAgentJoinTokenIsOneTime races two concurrent AttestAgent calls
+// against the same join token. Because ConsumeJoinToken is atomic, exactly
+// one call may succeed; the loser must be rejected and the token row must be
+// gone afterwards.
+func TestAttestAgentJoinTokenIsOneTime(t *testing.T) {
+	test := setupServiceTest(t, 0, false)
+	defer test.Cleanup()
+
+	ctx := t.Context()
+	test.setupAttestor(t)
+	test.setupJoinTokens(ctx, t)
+	test.setupNodes(ctx, t)
+	test.rateLimiter.count = 1
+
+	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, testKey)
+	require.NoError(t, err)
+
+	const numCalls = 2
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	results := make(chan error, numCalls)
+	for range numCalls {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			stream, err := test.client.AttestAgent(ctx)
+			if err != nil {
+				results <- err
+				return
+			}
+			_, err = attest(t, stream, getAttestAgentRequest("join_token", []byte("test_token"), csr))
+			_ = stream.CloseSend()
+			results <- err
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+
+	var successes, failures int
+	for err := range results {
+		switch {
+		case err == nil:
+			successes++
+		case status.Code(err) == codes.InvalidArgument &&
+			strings.Contains(err.Error(), "join token does not exist or has already been used"):
+			failures++
+		default:
+			t.Fatalf("unexpected attestation error: %v", err)
+		}
+	}
+	require.Equal(t, 1, successes, "exactly one concurrent attestation should succeed")
+	require.Equal(t, numCalls-1, failures, "the losing attestation must be rejected as an already-used token")
+
+	// The token was consumed (deleted) by the winning call.
+	joinToken, err := test.ds.FetchJoinToken(ctx, "test_token")
+	require.NoError(t, err)
+	require.Nil(t, joinToken, "join token row should be deleted after consumption")
+
+	// Exactly one attested node exists, and a follow-up retry cannot reuse
+	// the token.
+	node, err := test.ds.FetchAttestedNode(ctx, "spiffe://example.org/spire/agent/join_token/test_token")
+	require.NoError(t, err)
+	require.NotNil(t, node)
+
+	retryStream, err := test.client.AttestAgent(ctx)
+	require.NoError(t, err)
+	_, err = attest(t, retryStream, getAttestAgentRequest("join_token", []byte("test_token"), csr))
+	require.NoError(t, retryStream.CloseSend())
+	spiretest.RequireGRPCStatusContains(t, err, codes.InvalidArgument,
+		"failed to attest: join token does not exist or has already been used")
+}
+
 func TestAttestAgent(t *testing.T) {
 	testCsr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{}, testKey)
 	require.NoError(t, err)
@@ -2692,11 +2768,12 @@ func TestAttestAgent(t *testing.T) {
 					Level:   logrus.InfoLevel,
 					Message: "API accessed",
 					Data: logrus.Fields{
-						telemetry.Status:           "error",
-						telemetry.Type:             "audit",
-						telemetry.StatusCode:       "InvalidArgument",
-						telemetry.StatusMessage:    "failed to attest: join token does not exist or has already been used",
-						telemetry.NodeAttestorType: "join_token",
+						telemetry.Status:                     "error",
+						telemetry.Type:                       "audit",
+						telemetry.StatusCode:                 "InvalidArgument",
+						telemetry.StatusMessage:              "failed to attest: join token does not exist or has already been used",
+						telemetry.NodeAttestorType:           "join_token",
+						telemetry.JoinTokenAttestationReason: "token_not_consumed",
 					},
 				},
 			},
@@ -2775,11 +2852,12 @@ func TestAttestAgent(t *testing.T) {
 					Level:   logrus.InfoLevel,
 					Message: "API accessed",
 					Data: logrus.Fields{
-						telemetry.Status:           "error",
-						telemetry.Type:             "audit",
-						telemetry.StatusCode:       "InvalidArgument",
-						telemetry.StatusMessage:    "join token expired",
-						telemetry.NodeAttestorType: "join_token",
+						telemetry.Status:                     "error",
+						telemetry.Type:                       "audit",
+						telemetry.StatusCode:                 "InvalidArgument",
+						telemetry.StatusMessage:              "join token expired",
+						telemetry.NodeAttestorType:           "join_token",
+						telemetry.JoinTokenAttestationReason: "token_expired",
 					},
 				},
 			},
@@ -2822,11 +2900,12 @@ func TestAttestAgent(t *testing.T) {
 					Level:   logrus.InfoLevel,
 					Message: "API accessed",
 					Data: logrus.Fields{
-						telemetry.Status:           "error",
-						telemetry.Type:             "audit",
-						telemetry.StatusCode:       "InvalidArgument",
-						telemetry.StatusMessage:    "failed to attest: join token does not exist or has already been used",
-						telemetry.NodeAttestorType: "join_token",
+						telemetry.Status:                     "error",
+						telemetry.Type:                       "audit",
+						telemetry.StatusCode:                 "InvalidArgument",
+						telemetry.StatusMessage:              "failed to attest: join token does not exist or has already been used",
+						telemetry.NodeAttestorType:           "join_token",
+						telemetry.JoinTokenAttestationReason: "token_not_consumed",
 					},
 				},
 			},
@@ -3091,17 +3170,17 @@ func TestAttestAgent(t *testing.T) {
 			},
 		},
 		{
-			name:       "ds: fails to fetch join token",
+			name:       "ds: fails to consume join token",
 			request:    getAttestAgentRequest("join_token", []byte("test_token"), testCsr),
 			expectCode: codes.Internal,
-			expectMsg:  "failed to fetch join token",
+			expectMsg:  "failed to consume join token",
 			dsError: []error{
 				errors.New("some error"),
 			},
 			expectLogs: []spiretest.LogEntry{
 				{
 					Level:   logrus.ErrorLevel,
-					Message: "Failed to fetch join token",
+					Message: "Failed to consume join token",
 					Data: logrus.Fields{
 						telemetry.NodeAttestorType: "join_token",
 						logrus.ErrorKey:            "some error",
@@ -3114,39 +3193,7 @@ func TestAttestAgent(t *testing.T) {
 						telemetry.Status:           "error",
 						telemetry.Type:             "audit",
 						telemetry.StatusCode:       "Internal",
-						telemetry.StatusMessage:    "failed to fetch join token: some error",
-						telemetry.NodeAttestorType: "join_token",
-					},
-				},
-			},
-		},
-
-		{
-			name:       "ds: fails to delete join token",
-			request:    getAttestAgentRequest("join_token", []byte("test_token"), testCsr),
-			expectCode: codes.Internal,
-			expectMsg:  "failed to delete join token",
-			dsError: []error{
-				nil,
-				errors.New("some error"),
-			},
-			expectLogs: []spiretest.LogEntry{
-				{
-					Level:   logrus.ErrorLevel,
-					Message: "Failed to delete join token",
-					Data: logrus.Fields{
-						telemetry.NodeAttestorType: "join_token",
-						logrus.ErrorKey:            "some error",
-					},
-				},
-				{
-					Level:   logrus.InfoLevel,
-					Message: "API accessed",
-					Data: logrus.Fields{
-						telemetry.Status:           "error",
-						telemetry.Type:             "audit",
-						telemetry.StatusCode:       "Internal",
-						telemetry.StatusMessage:    "failed to delete join token: some error",
+						telemetry.StatusMessage:    "failed to consume join token: some error",
 						telemetry.NodeAttestorType: "join_token",
 					},
 				},
@@ -3159,7 +3206,6 @@ func TestAttestAgent(t *testing.T) {
 			expectCode: codes.Internal,
 			expectMsg:  "failed to fetch agent",
 			dsError: []error{
-				nil,
 				nil,
 				errors.New("some error"),
 			},
@@ -3196,7 +3242,6 @@ func TestAttestAgent(t *testing.T) {
 			dsError: []error{
 				nil,
 				nil,
-				nil,
 				errors.New("some error"),
 			},
 			expectLogs: []spiretest.LogEntry{
@@ -3231,7 +3276,6 @@ func TestAttestAgent(t *testing.T) {
 			expectCode: codes.Internal,
 			expectMsg:  "failed to create attested agent",
 			dsError: []error{
-				nil,
 				nil,
 				nil,
 				nil,

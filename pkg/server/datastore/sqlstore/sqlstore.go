@@ -661,6 +661,20 @@ func (ds *Plugin) DeleteJoinToken(ctx context.Context, token string) (err error)
 	})
 }
 
+// ConsumeJoinToken atomically fetches and deletes the given join token in a
+// single write transaction. It returns the consumed token, or nil when the
+// token does not exist (or was already consumed by a concurrent caller).
+func (ds *Plugin) ConsumeJoinToken(ctx context.Context, token string) (resp *datastore.JoinToken, err error) {
+	if err = ds.withReadModifyWriteTx(ctx, func(tx *gorm.DB) (err error) {
+		resp, err = consumeJoinToken(tx, token)
+		return err
+	}); err != nil {
+		return nil, err
+	}
+
+	return resp, nil
+}
+
 // PruneJoinTokens takes a Token message, and deletes all tokens which have expired
 // before the date in the message
 func (ds *Plugin) PruneJoinTokens(ctx context.Context, expiry time.Time) (err error) {
@@ -4381,6 +4395,40 @@ func deleteJoinToken(tx *gorm.DB, token string) error {
 	}
 
 	return nil
+}
+
+// consumeJoinToken fetches and deletes the given join token in the same
+// transaction. The transaction is opened with row locking (FOR UPDATE on
+// MySQL and PostgreSQL; sqlite3 serializes writers), so two concurrent
+// callers cannot both read the row. The winner gets the token and the loser
+// observes no row and gets nil back.
+func consumeJoinToken(tx *gorm.DB, token string) (*datastore.JoinToken, error) {
+	var model JoinToken
+	if err := tx.Find(&model, "token = ?", token).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			// The token does not exist, or a concurrent transaction already
+			// consumed it.
+			return nil, nil
+		}
+		return nil, sqlcommon.NewWrappedSQLError(err)
+	}
+
+	// A zero-value model means the row does not exist, or a concurrent
+	// transaction already consumed it.
+	if model.Token == "" {
+		return nil, nil
+	}
+
+	result := tx.Delete(&model)
+	if result.Error != nil {
+		return nil, sqlcommon.NewWrappedSQLError(result.Error)
+	}
+
+	if result.RowsAffected != 1 {
+		return nil, sqlcommon.NewSQLError("expected to consume one row, but %d rows were affected", result.RowsAffected)
+	}
+
+	return modelToJoinToken(model), nil
 }
 
 func pruneJoinTokens(tx *gorm.DB, expiresBefore time.Time) error {

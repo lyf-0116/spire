@@ -70,6 +70,10 @@ func TestWithMetrics(t *testing.T) {
 			methodName: "CreateJoinToken",
 		},
 		{
+			key:        "datastore.join_token.consume_join_token",
+			methodName: "ConsumeJoinToken",
+		},
+		{
 			key:        "datastore.registration_entry.create",
 			methodName: "CreateRegistrationEntry",
 		},
@@ -374,6 +378,10 @@ func (ds *fakeDataStore) DeleteFederationRelationship(context.Context, spiffeid.
 
 func (ds *fakeDataStore) DeleteJoinToken(context.Context, string) error {
 	return ds.err
+}
+
+func (ds *fakeDataStore) ConsumeJoinToken(context.Context, string) (*datastore.JoinToken, error) {
+	return &datastore.JoinToken{}, ds.err
 }
 
 func (ds *fakeDataStore) DeleteRegistrationEntry(context.Context, string) (*common.RegistrationEntry, error) {

@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -5040,6 +5041,91 @@ func (s *Suite) TestDeleteJoinToken() {
 	resp, err = s.ds.FetchJoinToken(ctx, joinToken2.Token)
 	s.Require().NoError(err)
 	s.Equal(joinToken2, resp)
+}
+
+func (s *Suite) TestConsumeJoinToken() {
+	now := time.Now().Truncate(time.Second)
+	joinToken := &datastore.JoinToken{
+		Token:  "consumable",
+		Expiry: now.Add(time.Minute),
+	}
+
+	err := s.ds.CreateJoinToken(ctx, joinToken)
+	s.Require().NoError(err)
+
+	// The first consumer wins and gets the token back.
+	consumed, err := s.ds.ConsumeJoinToken(ctx, joinToken.Token)
+	s.Require().NoError(err)
+	s.Equal(joinToken, consumed)
+
+	// The row is gone.
+	resp, err := s.ds.FetchJoinToken(ctx, joinToken.Token)
+	s.Require().NoError(err)
+	s.Nil(resp)
+
+	// A second consumer (e.g. a retry or a concurrent attestation that lost
+	// the race) gets nil rather than an error.
+	consumed, err = s.ds.ConsumeJoinToken(ctx, joinToken.Token)
+	s.Require().NoError(err)
+	s.Nil(consumed)
+
+	// A token that never existed behaves the same way.
+	consumed, err = s.ds.ConsumeJoinToken(ctx, "never-existed")
+	s.Require().NoError(err)
+	s.Nil(consumed)
+}
+
+func (s *Suite) TestConsumeJoinTokenIsAtomic() {
+	now := time.Now().Truncate(time.Second)
+	joinToken := &datastore.JoinToken{
+		Token:  "race",
+		Expiry: now.Add(time.Minute),
+	}
+
+	err := s.ds.CreateJoinToken(ctx, joinToken)
+	s.Require().NoError(err)
+
+	// Hammer the same token concurrently. Exactly one consumer must win.
+	const numGoroutines = 16
+	var wg sync.WaitGroup
+	results := make(chan *datastore.JoinToken, numGoroutines)
+	errs := make(chan error, numGoroutines)
+	start := make(chan struct{})
+	for range numGoroutines {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			consumed, err := s.ds.ConsumeJoinToken(ctx, joinToken.Token)
+			if err != nil {
+				errs <- err
+				return
+			}
+			results <- consumed
+		}()
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	close(errs)
+
+	for err := range errs {
+		s.Require().NoError(err)
+	}
+
+	var winners int
+	for consumed := range results {
+		if consumed != nil {
+			winners++
+			s.Equal(joinToken, consumed)
+		}
+	}
+	s.Require().Equal(1, winners, "exactly one concurrent consumer should win the token")
+
+	// The token row must be gone afterwards.
+	resp, err := s.ds.FetchJoinToken(ctx, joinToken.Token)
+	s.Require().NoError(err)
+	s.Nil(resp)
 }
 
 func (s *Suite) TestPruneJoinTokens() {

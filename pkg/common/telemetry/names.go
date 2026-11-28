@@ -519,6 +519,10 @@ const (
 	// Reason is the reason for something
 	Reason = "reason"
 
+	// JoinTokenAttestationReason tags the reason a join token attestation
+	// was rejected
+	JoinTokenAttestationReason = "join_token_attestation_reason"
+
 	// Reattestable declares if the agent should reattest when its SVID expires
 	Reattestable = "reattestable"
 
@@ -944,6 +948,9 @@ const (
 
 	// CreateJoinToken functionality related to creating a join token
 	CreateJoinToken = "create_join_token"
+
+	// ConsumeJoinToken functionality related to atomically consuming a join token
+	ConsumeJoinToken = "consume_join_token"
 
 	// CreateRegistrationEntry functionality related to creating a registration entry
 	CreateRegistrationEntry = "create_registration_entry"

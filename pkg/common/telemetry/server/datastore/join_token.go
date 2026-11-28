@@ -13,6 +13,12 @@ func StartCreateJoinTokenCall(m telemetry.Metrics) *telemetry.CallCounter {
 	return telemetry.StartCall(m, telemetry.Datastore, telemetry.JoinToken, telemetry.Create)
 }
 
+// StartConsumeJoinTokenCall return metric
+// for server's datastore, on consuming a join token.
+func StartConsumeJoinTokenCall(m telemetry.Metrics) *telemetry.CallCounter {
+	return telemetry.StartCall(m, telemetry.Datastore, telemetry.JoinToken, telemetry.ConsumeJoinToken)
+}
+
 // StartDeleteJoinTokenCall return metric
 // for server's datastore, on deleting a join token.
 func StartDeleteJoinTokenCall(m telemetry.Metrics) *telemetry.CallCounter {

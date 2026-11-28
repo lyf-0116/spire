@@ -95,6 +95,12 @@ func (w metricsWrapper) DeleteJoinToken(ctx context.Context, token string) (err 
 	return w.ds.DeleteJoinToken(ctx, token)
 }
 
+func (w metricsWrapper) ConsumeJoinToken(ctx context.Context, token string) (_ *datastore.JoinToken, err error) {
+	callCounter := StartConsumeJoinTokenCall(w.m)
+	defer callCounter.Done(&err)
+	return w.ds.ConsumeJoinToken(ctx, token)
+}
+
 func (w metricsWrapper) DeleteRegistrationEntry(ctx context.Context, entryID string) (_ *common.RegistrationEntry, err error) {
 	callCounter := StartDeleteRegistrationCall(w.m)
 	defer callCounter.Done(&err)

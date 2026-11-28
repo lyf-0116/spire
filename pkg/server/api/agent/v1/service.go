@@ -654,22 +654,39 @@ func (s *Service) getSelectorsFromAgentID(ctx context.Context, agentID string) (
 	return api.ProtoFromSelectors(selectors), nil
 }
 
+// Audit reason values recorded when a join token attestation is rejected.
+const (
+	joinTokenNotConsumedReason = "token_not_consumed"
+	joinTokenExpiredReason     = "token_expired"
+)
+
 func (s *Service) attestJoinToken(ctx context.Context, token string) (*nodeattestor.AttestResult, error) {
 	log := rpccontext.Logger(ctx).WithField(telemetry.NodeAttestorType, "join_token")
 
-	joinToken, err := s.ds.FetchJoinToken(ctx, token)
+	// ConsumeJoinToken fetches and deletes the token in a single write
+	// transaction. At most one concurrent caller can win the race, which is
+	// what makes a join token truly one-time. A nil token means the token
+	// never existed or another caller already consumed it; the two cases are
+	// indistinguishable from the outside and are both recorded in the audit
+	// log.
+	joinToken, err := s.ds.ConsumeJoinToken(ctx, token)
 	switch {
 	case err != nil:
-		return nil, commonapi.MakeErr(log, codes.Internal, "failed to fetch join token", err)
+		return nil, commonapi.MakeErr(log, codes.Internal, "failed to consume join token", err)
 	case joinToken == nil:
+		// Leave an audit trail so a lost race (a concurrent attestation that
+		// consumed the token first) is distinguishable from a typo'd or
+		// replayed token when investigating attestation failures. A missing
+		// token and an already-consumed token are indistinguishable from the
+		// outside, so both share this reason value.
+		rpccontext.AddRPCAuditFields(ctx, logrus.Fields{
+			telemetry.JoinTokenAttestationReason: joinTokenNotConsumedReason,
+		})
 		return nil, commonapi.MakeErr(log, codes.InvalidArgument, "failed to attest: join token does not exist or has already been used", nil)
-	}
-
-	err = s.ds.DeleteJoinToken(ctx, token)
-	switch {
-	case err != nil:
-		return nil, commonapi.MakeErr(log, codes.Internal, "failed to delete join token", err)
 	case joinToken.Expiry.Before(s.clk.Now()):
+		rpccontext.AddRPCAuditFields(ctx, logrus.Fields{
+			telemetry.JoinTokenAttestationReason: joinTokenExpiredReason,
+		})
 		return nil, commonapi.MakeErr(log, codes.InvalidArgument, "join token expired", nil)
 	}
 

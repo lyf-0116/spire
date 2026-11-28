@@ -65,6 +65,12 @@ type DataStore interface {
 
 	// Tokens
 	CreateJoinToken(context.Context, *JoinToken) error
+	// ConsumeJoinToken atomically fetches and deletes the given join token
+	// in a single write transaction. It returns the consumed token when the
+	// caller is the unique winner, or nil when the token does not exist
+	// (including when a concurrent caller already consumed it). This is the
+	// only way to guarantee that a one-time join token is used at most once.
+	ConsumeJoinToken(ctx context.Context, token string) (*JoinToken, error)
 	DeleteJoinToken(ctx context.Context, token string) error
 	FetchJoinToken(ctx context.Context, token string) (*JoinToken, error)
 	PruneJoinTokens(context.Context, time.Time) error

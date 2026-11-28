@@ -382,6 +382,13 @@ func (s *DataStore) DeleteJoinToken(ctx context.Context, token string) error {
 	return s.ds.DeleteJoinToken(ctx, token)
 }
 
+func (s *DataStore) ConsumeJoinToken(ctx context.Context, token string) (*datastore.JoinToken, error) {
+	if err := s.getNextError(); err != nil {
+		return nil, err
+	}
+	return s.ds.ConsumeJoinToken(ctx, token)
+}
+
 func (s *DataStore) PruneJoinTokens(ctx context.Context, expiresBefore time.Time) error {
 	if err := s.getNextError(); err != nil {
 		return err
